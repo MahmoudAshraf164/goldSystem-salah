@@ -26,13 +26,13 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { Role } from '../../common/enums/role.enum';
 
 @ApiTags('مبيعات الباركود بالفواتير (Barcode Sales & Invoices)')
-@ApiBearerAuth('access-token')
-@UseGuards(AuthGuard, RolesGuard)
 @Controller('barcode-sales')
 export class BarcodeSalesController {
   constructor(private readonly barcodeSalesService: BarcodeSalesService) {}
 
   @Post('checkout')
+  @ApiBearerAuth('access-token')
+  @UseGuards(AuthGuard, RolesGuard)
   @Roles(Role.OWNER, Role.Employee)
   @ApiOperation({
     summary: 'إتمام عملية بيع بالباركود وإصدار فاتورة',
@@ -54,6 +54,8 @@ export class BarcodeSalesController {
   }
 
   @Get('invoices')
+  @ApiBearerAuth('access-token')
+  @UseGuards(AuthGuard, RolesGuard)
   @Roles(Role.OWNER, Role.Employee)
   @ApiOperation({
     summary: 'جلب جميع فواتير مبيعات الباركود',
@@ -66,6 +68,8 @@ export class BarcodeSalesController {
   }
 
   @Patch('invoices/:id')
+  @ApiBearerAuth('access-token')
+  @UseGuards(AuthGuard, RolesGuard)
   @Roles(Role.OWNER, Role.Employee)
   @ApiOperation({
     summary: 'تعديل فاتورة بيع بالباركود قائمة',
@@ -85,6 +89,8 @@ export class BarcodeSalesController {
   }
 
   @Get('invoices/:id')
+  @ApiBearerAuth('access-token')
+  @UseGuards(AuthGuard, RolesGuard)
   @Roles(Role.OWNER, Role.Employee)
   @ApiOperation({
     summary: 'جلب تفاصيل فاتورة بيع بالباركود بواسطة الـ ID',
@@ -99,6 +105,8 @@ export class BarcodeSalesController {
   }
 
   @Patch('invoices/:id/cancel')
+  @ApiBearerAuth('access-token')
+  @UseGuards(AuthGuard, RolesGuard)
   @Roles(Role.OWNER, Role.Employee)
   @ApiOperation({
     summary: 'إلغاء فاتورة بيع واسترجاع المخزون والنقدية',
@@ -113,5 +121,26 @@ export class BarcodeSalesController {
   async cancelInvoice(@Param('id') id: string, @Request() req: any) {
     const userId = req.user?.userId || req.user?.sub;
     return this.barcodeSalesService.cancelInvoice(id, userId);
+  }
+
+  // 🌐 Endpoint عامة (Public) - بدون AuthGuard أو RolesGuard
+  @Get('public/:token')
+  @ApiOperation({
+    summary: 'عرض تفاصيل الفاتورة للعميل عبر QR Code (Public)',
+  })
+  @ApiParam({
+    name: 'token',
+    description: 'رمز التحقق الفريد الخاص بالفاتورة (publicToken)',
+  })
+  @ApiOkResponse({ description: 'تم التحقق من الفاتورة بنجاح' })
+  @ApiNotFoundResponse({
+    description: 'الفاتورة غير موجودة أو الرابط غير صالح',
+  })
+  async getPublicInvoice(@Param('token') token: string) {
+    const data = await this.barcodeSalesService.findPublicInvoiceByToken(token);
+    return {
+      message: 'تم التحقق من الفاتورة بنجاح',
+      data,
+    };
   }
 }

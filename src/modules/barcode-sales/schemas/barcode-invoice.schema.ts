@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document, Types } from 'mongoose';
+import * as crypto from 'crypto';
 
 export type BarcodeInvoiceDocument = BarcodeInvoice & Document;
 
@@ -80,6 +81,15 @@ export const BarcodeInvoiceItemSchema =
 export class BarcodeInvoice {
   @Prop({ required: true, unique: true, index: true })
   invoiceNumber: string;
+
+  @Prop({
+    type: String,
+    unique: true,
+    sparse: true,
+    index: true,
+    default: () => crypto.randomUUID(),
+  })
+  publicToken: string;
 
   @Prop({ type: [BarcodeInvoiceItemSchema], required: true })
   items: BarcodeInvoiceItem[];

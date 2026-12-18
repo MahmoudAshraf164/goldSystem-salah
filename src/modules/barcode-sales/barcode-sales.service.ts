@@ -781,4 +781,41 @@ export class BarcodeSalesService {
       throw new InternalServerErrorException('حدث خطأ أثناء إلغاء الفاتورة');
     }
   }
+
+  async findPublicInvoiceByToken(token: string) {
+    const invoice = await this.invoiceModel
+      .findOne({ publicToken: token })
+      .populate('customer', 'fullName phoneNumber country')
+      .select(
+        'invoiceNumber items totalNetWeight finalPaidAmount totalAmount createdAt status isCancelled customerCountry customer',
+      )
+      .exec();
+
+    if (!invoice) {
+      throw new NotFoundException('الفاتورة غير موجودة أو الرابط غير صالح');
+    }
+
+    return {
+      invoiceNumber: invoice.invoiceNumber,
+      status: invoice.isCancelled ? 'CANCELLED' : 'ACTIVE',
+      createdAt: (invoice as any).createdAt,
+      customer: {
+        fullName: (invoice.customer as any)?.fullName || '-',
+        country:
+          invoice.customerCountry || (invoice.customer as any)?.country || '-',
+        // إخفاء جزء من رقم الهاتف للأمان لو حبيت (مثلاً: 010****678)
+        phoneNumber: (invoice.customer as any)?.phoneNumber || null,
+      },
+      totalNetWeight: invoice.totalNetWeight,
+      totalAmount: invoice.finalPaidAmount || invoice.totalAmount,
+      items: invoice.items.map((it: any) => ({
+        barcode: it.barcode,
+        title: it.title,
+        karat: it.karat,
+        netWeight: it.netWeight,
+        goldPricePerGram: it.goldPricePerGram,
+        finalPrice: it.finalPrice,
+      })),
+    };
+  }
 }
