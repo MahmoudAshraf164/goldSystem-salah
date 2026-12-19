@@ -53,11 +53,15 @@ export class BarcodeInventoryService {
 
     let candidateBarcode = `${prefix}${sequence.toString().padStart(5, '0')}`;
 
-    let exists = await this.barcodeInventoryModel.exists({ barcode: candidateBarcode });
+    let exists = await this.barcodeInventoryModel.exists({
+      barcode: candidateBarcode,
+    });
     while (exists) {
       sequence++;
       candidateBarcode = `${prefix}${sequence.toString().padStart(5, '0')}`;
-      exists = await this.barcodeInventoryModel.exists({ barcode: candidateBarcode });
+      exists = await this.barcodeInventoryModel.exists({
+        barcode: candidateBarcode,
+      });
     }
 
     return candidateBarcode;
@@ -109,7 +113,7 @@ export class BarcodeInventoryService {
     };
   }
 
-  // 1. إضافة قطعة باركود جديدة وتحديث المخزون الرئيسي آلياً (الأولي والحالي)
+  // 1. إضافة قطعة باركود جديدة وتحديث المخزون الرئيسي آلياً (الأولي والحالي) داخل Transaction
   async createItem(
     dto: CreateBarcodeItemDto,
     userId: string,
@@ -160,9 +164,12 @@ export class BarcodeInventoryService {
         const filter: any = {
           karat: dto.karat,
           companyName: cleanedCompanyName,
+          title: dto.title?.trim(),
           isArchived: false,
         };
-        if (dto.category) filter.category = new Types.ObjectId(dto.category);
+        if (dto.category && Types.ObjectId.isValid(dto.category)) {
+          filter.category = new Types.ObjectId(dto.category);
+        }
 
         inventoryItem = await this.inventoryModel
           .findOne(filter)
@@ -174,7 +181,10 @@ export class BarcodeInventoryService {
         inventoryItem = new this.inventoryModel({
           title: dto.title,
           companyName: cleanedCompanyName,
-          category: dto.category ? new Types.ObjectId(dto.category) : null,
+          category:
+            dto.category && Types.ObjectId.isValid(dto.category)
+              ? new Types.ObjectId(dto.category)
+              : null,
           karat: dto.karat,
           initialCount: 1,
           currentCount: 1,
@@ -185,11 +195,12 @@ export class BarcodeInventoryService {
           tagDetails: tagWeight > 0 ? [{ count: 1, weight: tagWeight }] : [],
         });
       } else {
-        // زيادة الأعداد والأوزان الحالية والابتدائية
         inventoryItem.initialCount += 1;
         inventoryItem.currentCount += 1;
         inventoryItem.initialGrossWeight = parseFloat(
-          ((inventoryItem.initialGrossWeight || 0) + dto.grossWeight).toFixed(3),
+          ((inventoryItem.initialGrossWeight || 0) + dto.grossWeight).toFixed(
+            3,
+          ),
         );
         inventoryItem.initialNetWeight = parseFloat(
           ((inventoryItem.initialNetWeight || 0) + netWeight).toFixed(3),
@@ -288,243 +299,304 @@ export class BarcodeInventoryService {
     return items.map((item) => this.formatItemWithImages(item));
   }
 
-  // 4. تعديل قطعة الباركود وإعادة مزامنة الحسابات والوزن الابتدائي في المخزون الرئيسي
+  // 4. تعديل قطعة الباركود وإعادة مزامنة الحسابات داخل Transaction مع حماية Math.max(0, ...)
   async updateItem(
     idOrBarcode: string,
     updateDto: UpdateBarcodeItemDto,
     userId: string,
     imageUrl: string | null = null,
   ): Promise<BarcodeInventory> {
-    const isObjectId = Types.ObjectId.isValid(idOrBarcode);
-    const query = isObjectId
-      ? { _id: idOrBarcode, isArchived: false }
-      : { barcode: idOrBarcode.trim(), isArchived: false };
+    const session = await this.connection.startSession();
+    session.startTransaction();
 
-    const item = await this.barcodeInventoryModel.findOne(query).exec();
+    try {
+      const isObjectId = Types.ObjectId.isValid(idOrBarcode);
+      const query = isObjectId
+        ? { _id: idOrBarcode, isArchived: false }
+        : { barcode: idOrBarcode.trim(), isArchived: false };
 
-    if (!item) {
-      throw new NotFoundException('القطعة المطلوبة غير موجودة أو مؤرشفة');
-    }
-
-    if (item.status === 'SOLD') {
-      throw new BadRequestException('لا يمكن تعديل قطعة مباعة بالفعل!');
-    }
-
-    if (updateDto.barcode && updateDto.barcode.trim() !== item.barcode) {
-      const existingWithBarcode = await this.barcodeInventoryModel
-        .findOne({
-          barcode: updateDto.barcode.trim(),
-          _id: { $ne: item._id },
-        })
+      const item = await this.barcodeInventoryModel
+        .findOne(query)
+        .session(session)
         .exec();
 
-      if (existingWithBarcode) {
-        throw new BadRequestException(
-          `الباركود (${updateDto.barcode}) مستخدم بالفعل لقطعة أخرى!`,
-        );
-      }
-    }
-
-    const grossWeight = updateDto.grossWeight ?? item.grossWeight;
-    const tagWeight = updateDto.tagWeight ?? item.tagWeight;
-    const netWeight = parseFloat((grossWeight - tagWeight).toFixed(3));
-
-    if (netWeight <= 0) {
-      throw new BadRequestException('الوزن الصافي الناتج غير صالح!');
-    }
-
-    const updatedImageUrl = imageUrl ? imageUrl : item.imageUrl;
-
-    const rawNewInvId = updateDto.inventoryRef || updateDto.inventoryId;
-    const oldInvId = item.inventoryRef ? item.inventoryRef.toString() : null;
-    const newInvId = rawNewInvId ? rawNewInvId.toString() : oldInvId;
-
-    // نقل القطعة من مجموعة مخزونية لأخرى
-    if (oldInvId && newInvId && oldInvId !== newInvId) {
-      const oldInv = await this.inventoryModel.findById(oldInvId).exec();
-      if (oldInv) {
-        oldInv.currentCount = Math.max(0, oldInv.currentCount - 1);
-        oldInv.initialCount = Math.max(0, oldInv.initialCount - 1);
-        oldInv.totalGrossWeight = parseFloat(
-          Math.max(0, oldInv.totalGrossWeight - item.grossWeight).toFixed(3),
-        );
-        oldInv.totalNetWeight = parseFloat(
-          Math.max(0, oldInv.totalNetWeight - item.netWeight).toFixed(3),
-        );
-        oldInv.initialGrossWeight = parseFloat(
-          Math.max(0, (oldInv.initialGrossWeight || 0) - item.grossWeight).toFixed(3),
-        );
-        oldInv.initialNetWeight = parseFloat(
-          Math.max(0, (oldInv.initialNetWeight || 0) - item.netWeight).toFixed(3),
-        );
-        oldInv.tagDetails = this.updateTagDetailsList(
-          oldInv.tagDetails,
-          item.tagWeight,
-          -1,
-        );
-        await oldInv.save();
+      if (!item) {
+        throw new NotFoundException('القطعة المطلوبة غير موجودة أو مؤرشفة');
       }
 
-      const newInv = await this.inventoryModel.findById(newInvId).exec();
-      if (newInv) {
-        newInv.currentCount += 1;
-        newInv.initialCount += 1;
-        newInv.totalGrossWeight = parseFloat(
-          (newInv.totalGrossWeight + grossWeight).toFixed(3),
-        );
-        newInv.totalNetWeight = parseFloat(
-          (newInv.totalNetWeight + netWeight).toFixed(3),
-        );
-        newInv.initialGrossWeight = parseFloat(
-          ((newInv.initialGrossWeight || 0) + grossWeight).toFixed(3),
-        );
-        newInv.initialNetWeight = parseFloat(
-          ((newInv.initialNetWeight || 0) + netWeight).toFixed(3),
-        );
-        newInv.tagDetails = this.updateTagDetailsList(
-          newInv.tagDetails,
-          tagWeight,
-          1,
-        );
-        await newInv.save();
+      if (item.status === 'SOLD') {
+        throw new BadRequestException('لا يمكن تعديل قطعة مباعة بالفعل!');
       }
-    } else if (newInvId) {
-      // تعديل الوزنة في نفس المجموعة (يعدل القائم والصافي الحالي والابتدائي معاً)
-      const weightDiffGross = parseFloat(
-        (grossWeight - item.grossWeight).toFixed(3),
-      );
-      const weightDiffNet = parseFloat((netWeight - item.netWeight).toFixed(3));
 
-      const invItem = await this.inventoryModel.findById(newInvId).exec();
-      if (invItem) {
-        invItem.totalGrossWeight = parseFloat(
-          (invItem.totalGrossWeight + weightDiffGross).toFixed(3),
-        );
-        invItem.totalNetWeight = parseFloat(
-          (invItem.totalNetWeight + weightDiffNet).toFixed(3),
-        );
-        invItem.initialGrossWeight = parseFloat(
-          ((invItem.initialGrossWeight || 0) + weightDiffGross).toFixed(3),
-        );
-        invItem.initialNetWeight = parseFloat(
-          ((invItem.initialNetWeight || 0) + weightDiffNet).toFixed(3),
-        );
+      if (updateDto.barcode && updateDto.barcode.trim() !== item.barcode) {
+        const existingWithBarcode = await this.barcodeInventoryModel
+          .findOne({
+            barcode: updateDto.barcode.trim(),
+            _id: { $ne: item._id },
+          })
+          .session(session)
+          .exec();
 
-        if (item.tagWeight !== tagWeight) {
-          invItem.tagDetails = this.updateTagDetailsList(
-            invItem.tagDetails,
+        if (existingWithBarcode) {
+          throw new BadRequestException(
+            `الباركود (${updateDto.barcode}) مستخدم بالفعل لقطعة أخرى!`,
+          );
+        }
+      }
+
+      const grossWeight = updateDto.grossWeight ?? item.grossWeight;
+      const tagWeight = updateDto.tagWeight ?? item.tagWeight;
+      const netWeight = parseFloat((grossWeight - tagWeight).toFixed(3));
+
+      if (netWeight <= 0) {
+        throw new BadRequestException('الوزن الصافي الناتج غير صالح!');
+      }
+
+      const updatedImageUrl = imageUrl ? imageUrl : item.imageUrl;
+
+      const rawNewInvId = updateDto.inventoryRef || updateDto.inventoryId;
+      const oldInvId = item.inventoryRef ? item.inventoryRef.toString() : null;
+      const newInvId = rawNewInvId ? rawNewInvId.toString() : oldInvId;
+
+      // نقل القطعة من مجموعة مخزونية لأخرى
+      if (oldInvId && newInvId && oldInvId !== newInvId) {
+        const oldInv = await this.inventoryModel
+          .findById(oldInvId)
+          .session(session)
+          .exec();
+        if (oldInv) {
+          oldInv.currentCount = Math.max(0, oldInv.currentCount - 1);
+          oldInv.initialCount = Math.max(0, oldInv.initialCount - 1);
+          oldInv.totalGrossWeight = parseFloat(
+            Math.max(0, oldInv.totalGrossWeight - item.grossWeight).toFixed(3),
+          );
+          oldInv.totalNetWeight = parseFloat(
+            Math.max(0, oldInv.totalNetWeight - item.netWeight).toFixed(3),
+          );
+          oldInv.initialGrossWeight = parseFloat(
+            Math.max(
+              0,
+              (oldInv.initialGrossWeight || 0) - item.grossWeight,
+            ).toFixed(3),
+          );
+          oldInv.initialNetWeight = parseFloat(
+            Math.max(
+              0,
+              (oldInv.initialNetWeight || 0) - item.netWeight,
+            ).toFixed(3),
+          );
+          oldInv.tagDetails = this.updateTagDetailsList(
+            oldInv.tagDetails,
             item.tagWeight,
             -1,
           );
-          invItem.tagDetails = this.updateTagDetailsList(
-            invItem.tagDetails,
+          await oldInv.save({ session });
+        }
+
+        const newInv = await this.inventoryModel
+          .findById(newInvId)
+          .session(session)
+          .exec();
+        if (newInv) {
+          newInv.currentCount += 1;
+          newInv.initialCount += 1;
+          newInv.totalGrossWeight = parseFloat(
+            (newInv.totalGrossWeight + grossWeight).toFixed(3),
+          );
+          newInv.totalNetWeight = parseFloat(
+            (newInv.totalNetWeight + netWeight).toFixed(3),
+          );
+          newInv.initialGrossWeight = parseFloat(
+            ((newInv.initialGrossWeight || 0) + grossWeight).toFixed(3),
+          );
+          newInv.initialNetWeight = parseFloat(
+            ((newInv.initialNetWeight || 0) + netWeight).toFixed(3),
+          );
+          newInv.tagDetails = this.updateTagDetailsList(
+            newInv.tagDetails,
             tagWeight,
             1,
           );
+          await newInv.save({ session });
         }
+      } else if (newInvId) {
+        // تعديل الوزنة في نفس المجموعة مع حماية Math.max(0, ...)
+        const weightDiffGross = parseFloat(
+          (grossWeight - item.grossWeight).toFixed(3),
+        );
+        const weightDiffNet = parseFloat(
+          (netWeight - item.netWeight).toFixed(3),
+        );
 
-        await invItem.save();
+        const invItem = await this.inventoryModel
+          .findById(newInvId)
+          .session(session)
+          .exec();
+        if (invItem) {
+          invItem.totalGrossWeight = parseFloat(
+            Math.max(0, invItem.totalGrossWeight + weightDiffGross).toFixed(3),
+          );
+          invItem.totalNetWeight = parseFloat(
+            Math.max(0, invItem.totalNetWeight + weightDiffNet).toFixed(3),
+          );
+          invItem.initialGrossWeight = parseFloat(
+            Math.max(
+              0,
+              (invItem.initialGrossWeight || 0) + weightDiffGross,
+            ).toFixed(3),
+          );
+          invItem.initialNetWeight = parseFloat(
+            Math.max(
+              0,
+              (invItem.initialNetWeight || 0) + weightDiffNet,
+            ).toFixed(3),
+          );
+
+          if (item.tagWeight !== tagWeight) {
+            invItem.tagDetails = this.updateTagDetailsList(
+              invItem.tagDetails,
+              item.tagWeight,
+              -1,
+            );
+            invItem.tagDetails = this.updateTagDetailsList(
+              invItem.tagDetails,
+              tagWeight,
+              1,
+            );
+          }
+
+          await invItem.save({ session });
+        }
       }
+
+      const updateData: any = {
+        ...updateDto,
+        grossWeight,
+        tagWeight,
+        netWeight,
+        imageUrl: updatedImageUrl,
+        inventoryRef: newInvId
+          ? new Types.ObjectId(newInvId)
+          : item.inventoryRef,
+        companyName:
+          updateDto.companyName !== undefined
+            ? updateDto.companyName.trim() || '-'
+            : item.companyName,
+      };
+
+      if (updateDto.category) {
+        updateData.category = new Types.ObjectId(updateDto.category);
+      }
+
+      delete updateData.inventoryId;
+      delete updateData.file;
+
+      if (!updateDto.barcode) {
+        delete updateData.barcode;
+      } else {
+        updateData.barcode = updateDto.barcode.trim();
+      }
+
+      const updatedItem = await this.barcodeInventoryModel
+        .findByIdAndUpdate(item._id, updateData, { new: true, session })
+        .populate('category', 'name')
+        .populate('inventoryRef')
+        .exec();
+
+      if (!updatedItem) {
+        throw new NotFoundException('فشل تعديل القطعة');
+      }
+
+      await session.commitTransaction();
+      session.endSession();
+
+      return this.formatItemWithImages(updatedItem);
+    } catch (error) {
+      await session.abortTransaction();
+      session.endSession();
+      throw error;
     }
-
-    const updateData: any = {
-      ...updateDto,
-      grossWeight,
-      tagWeight,
-      netWeight,
-      imageUrl: updatedImageUrl,
-      inventoryRef: newInvId ? new Types.ObjectId(newInvId) : item.inventoryRef,
-      companyName:
-        updateDto.companyName !== undefined
-          ? updateDto.companyName.trim() || '-'
-          : item.companyName,
-    };
-
-    if (updateDto.category) {
-      updateData.category = new Types.ObjectId(updateDto.category);
-    }
-
-    delete updateData.inventoryId;
-    delete updateData.file;
-
-    if (!updateDto.barcode) {
-      delete updateData.barcode;
-    } else {
-      updateData.barcode = updateDto.barcode.trim();
-    }
-
-    const updatedItem = await this.barcodeInventoryModel
-      .findByIdAndUpdate(item._id, updateData, { new: true })
-      .populate('category', 'name')
-      .populate('inventoryRef')
-      .exec();
-
-    if (!updatedItem) {
-      throw new NotFoundException('فشل تعديل القطعة');
-    }
-
-    return this.formatItemWithImages(updatedItem);
   }
 
-  // 5. الحذف والتنقيص التلقائي من الأعداد والأوزان الابتدائية والحالية
+  // 5. الحذف والتنقيص التلقائي من الأعداد والأوزان الابتدائية والحالية داخل Transaction
   async softDelete(id: string, userId: string): Promise<void> {
-    const item = await this.barcodeInventoryModel
-      .findOne({ _id: id, isArchived: false })
-      .exec();
+    const session = await this.connection.startSession();
+    session.startTransaction();
 
-    if (!item) {
-      throw new NotFoundException('القطعة غير موجودة أو مؤرشفة');
-    }
-
-    if (item.status === 'SOLD') {
-      throw new BadRequestException('لا يمكن أرشفة قطعة تم بيعها!');
-    }
-
-    await this.barcodeInventoryModel
-      .updateOne({ _id: id }, { isArchived: true })
-      .exec();
-
-    if (item.inventoryRef) {
-      const invItem = await this.inventoryModel
-        .findById(item.inventoryRef)
+    try {
+      const item = await this.barcodeInventoryModel
+        .findOne({ _id: id, isArchived: false })
+        .session(session)
         .exec();
-      if (invItem) {
-        invItem.currentCount = Math.max(0, invItem.currentCount - 1);
-        invItem.initialCount = Math.max(0, invItem.initialCount - 1);
-        invItem.totalGrossWeight = parseFloat(
-          Math.max(0, invItem.totalGrossWeight - item.grossWeight).toFixed(3),
-        );
-        invItem.totalNetWeight = parseFloat(
-          Math.max(0, invItem.totalNetWeight - item.netWeight).toFixed(3),
-        );
-        invItem.initialGrossWeight = parseFloat(
-          Math.max(0, (invItem.initialGrossWeight || 0) - item.grossWeight).toFixed(3),
-        );
-        invItem.initialNetWeight = parseFloat(
-          Math.max(0, (invItem.initialNetWeight || 0) - item.netWeight).toFixed(3),
-        );
 
-        if (item.tagWeight > 0) {
-          invItem.tagDetails = this.updateTagDetailsList(
-            invItem.tagDetails,
-            item.tagWeight,
-            -1,
-          );
-        }
-
-        await invItem.save();
+      if (!item) {
+        throw new NotFoundException('القطعة غير موجودة أو مؤرشفة');
       }
-    }
 
-    await this.movementsService.logMovement({
-      inventoryItem: (item.inventoryRef || item._id).toString(),
-      type: 'SALE_OUT',
-      countChange: -1,
-      grossWeightChange: -item.grossWeight,
-      netWeightChange: -item.netWeight,
-      actionBy: userId,
-      reason: `أرشفة/حذف قطعة الباركود [${item.barcode}]`,
-    });
+      if (item.status === 'SOLD') {
+        throw new BadRequestException('لا يمكن أرشفة قطعة تم بيعها!');
+      }
+
+      await this.barcodeInventoryModel
+        .updateOne({ _id: id }, { isArchived: true }, { session })
+        .exec();
+
+      if (item.inventoryRef) {
+        const invItem = await this.inventoryModel
+          .findById(item.inventoryRef)
+          .session(session)
+          .exec();
+        if (invItem) {
+          invItem.currentCount = Math.max(0, invItem.currentCount - 1);
+          invItem.initialCount = Math.max(0, invItem.initialCount - 1);
+          invItem.totalGrossWeight = parseFloat(
+            Math.max(0, invItem.totalGrossWeight - item.grossWeight).toFixed(3),
+          );
+          invItem.totalNetWeight = parseFloat(
+            Math.max(0, invItem.totalNetWeight - item.netWeight).toFixed(3),
+          );
+          invItem.initialGrossWeight = parseFloat(
+            Math.max(
+              0,
+              (invItem.initialGrossWeight || 0) - item.grossWeight,
+            ).toFixed(3),
+          );
+          invItem.initialNetWeight = parseFloat(
+            Math.max(
+              0,
+              (invItem.initialNetWeight || 0) - item.netWeight,
+            ).toFixed(3),
+          );
+
+          if (item.tagWeight > 0) {
+            invItem.tagDetails = this.updateTagDetailsList(
+              invItem.tagDetails,
+              item.tagWeight,
+              -1,
+            );
+          }
+
+          await invItem.save({ session });
+        }
+      }
+
+      await this.movementsService.logMovement({
+        inventoryItem: (item.inventoryRef || item._id).toString(),
+        type: 'SALE_OUT',
+        countChange: -1,
+        grossWeightChange: -item.grossWeight,
+        netWeightChange: -item.netWeight,
+        actionBy: userId,
+        reason: `أرشفة/حذف قطعة الباركود [${item.barcode}]`,
+      });
+
+      await session.commitTransaction();
+      session.endSession();
+    } catch (error) {
+      await session.abortTransaction();
+      session.endSession();
+      throw error;
+    }
   }
 
   // 6. جلب القطع المؤرشفة
