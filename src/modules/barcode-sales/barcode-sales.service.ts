@@ -65,13 +65,20 @@ export class BarcodeSalesService {
       0,
       parentInventory.currentCount + countFactor,
     );
-    parentInventory.totalGrossWeight = parseFloat(
-      (parentInventory.totalGrossWeight + grossWeight * countFactor).toFixed(3),
+    parentInventory.totalGrossWeight = Math.max(
+      0,
+      parseFloat(
+        (parentInventory.totalGrossWeight + grossWeight * countFactor).toFixed(
+          3,
+        ),
+      ),
     );
-    parentInventory.totalNetWeight = parseFloat(
-      (parentInventory.totalNetWeight + netWeight * countFactor).toFixed(3),
+    parentInventory.totalNetWeight = Math.max(
+      0,
+      parseFloat(
+        (parentInventory.totalNetWeight + netWeight * countFactor).toFixed(3),
+      ),
     );
-
     if (
       tagWeight &&
       tagWeight > 0 &&
