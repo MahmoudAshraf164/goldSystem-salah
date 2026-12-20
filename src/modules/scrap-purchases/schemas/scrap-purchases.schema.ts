@@ -19,10 +19,14 @@ export class ScrapPurchase extends Document {
   weight: number; // الوزن بالجرام
 
   @Prop({ type: Number, required: true, min: 0 })
-  totalPrice: number; // المبلغ النقدي المدفوع من الخزنة
+  totalPrice: number; // المبلغ النقدي المدفوع من الخزنة (أو قيمة البدل)
 
   @Prop({ type: String, default: '' })
   notes: string; // ملاحظات أو بيان قطعة الكسر
+
+  // --- حقل ربط الاستبدال ---
+  @Prop({ type: String, default: null, index: true })
+  exchangeGroupId?: string | null; // لو موجود يبقى العملية جزء من استبدال ومرتبطة بفاتورة جديد
 
   @Prop({ type: Types.ObjectId, ref: 'User', required: true })
   actionBy: Types.ObjectId; // الموظف/المالك الذي أجرى عملية الشراء

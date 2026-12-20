@@ -25,6 +25,7 @@ import {
   SupplierTransaction,
   SupplierTransactionSchema,
 } from '../suppliers/schemas/supplier-transaction.schema';
+import { SafeModule } from '../safe/safe.module';
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import {
       { name: ScrapPurchase.name, schema: ScrapPurchaseSchema },
       { name: SupplierTransaction.name, schema: SupplierTransactionSchema },
     ]),
+    SafeModule,
   ],
   controllers: [DailyLedgerController],
   providers: [DailyLedgerService],

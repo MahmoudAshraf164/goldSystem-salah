@@ -1,11 +1,24 @@
 import {
   Controller,
   Get,
+  Post,
+  Patch,
+  Param,
+  Body,
+  Query,
+  Request,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import {
+  ApiTags,
+  ApiBearerAuth,
+  ApiOperation,
+  ApiQuery,
+  ApiParam,
+  ApiBody,
+} from '@nestjs/swagger';
 import { DailyLedgerService } from './daily-ledger.service';
 import { AuthGuard } from '../auth/guards/auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -33,6 +46,133 @@ export class DailyLedgerController {
       message:
         'تم احتساب مقارنة الجرد لليوم وأمس وإجمالي الأسبوع المنصرم بنجاح تام',
       data: report,
+    };
+  }
+
+  @Get('book')
+  @Roles(Role.OWNER, Role.Employee)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'دفتر اليومية التفصيلي (الداخل يمين / الخارج شمال) لأي يوم تختاره',
+  })
+  @ApiQuery({
+    name: 'date',
+    required: false,
+    example: '2026-12-20',
+    description: 'التاريخ بصيغة YYYY-MM-DD (افتراضياً اليوم بتوقيت القاهرة)',
+  })
+  async getDailyBook(@Query('date') date?: string) {
+    const book = await this.ledgerService.getDailyBookByDate(date);
+    return {
+      success: true,
+      message: 'تم جلب دفتر اليومية بنجاح',
+      data: book,
+    };
+  }
+
+  @Patch('barcode-remaining/:invoiceId')
+  @Roles(Role.OWNER, Role.Employee)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'تسجيل أو تعديل مبلغ باقي (آجل) وملحوظة في صف فاتورة باركود',
+  })
+  @ApiParam({
+    name: 'invoiceId',
+    description: 'معرف فاتورة الباركود (MongoDB ObjectId)',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['remainingAmount'],
+      properties: {
+        remainingAmount: { type: 'number', example: 3000 },
+        remainingNote: { type: 'string', example: 'فاضل 3000 لأم أحمد' },
+      },
+    },
+  })
+  async setBarcodeRemaining(
+    @Param('invoiceId') invoiceId: string,
+    @Body() body: { remainingAmount: number; remainingNote?: string },
+    @Request() req: any,
+  ) {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const invoice = await this.ledgerService.setBarcodeInvoiceRemaining(
+      invoiceId,
+      Number(body.remainingAmount || 0),
+      body.remainingNote || '',
+      userId,
+    );
+    return {
+      success: true,
+      message: 'تم تسجيل الباقي وتحديث الخزنة بنجاح',
+      data: invoice,
+    };
+  }
+
+  @Post('quick-expense')
+  @Roles(Role.OWNER, Role.Employee)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'إضافة مصروف نثري سريع من العمود الشمال في دفتر اليومية',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['title', 'amount'],
+      properties: {
+        title: { type: 'string', example: 'شاي وضيافة' },
+        amount: { type: 'number', example: 50 },
+      },
+    },
+  })
+  async addQuickExpense(
+    @Body() body: { title: string; amount: number },
+    @Request() req: any,
+  ) {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const expense = await this.ledgerService.addQuickExpense(
+      body.title,
+      Number(body.amount),
+      userId,
+    );
+    return {
+      success: true,
+      message: 'تم تسجيل المصروف وخصمه من الخزنة بنجاح',
+      data: expense,
+    };
+  }
+
+  @Post('link-exchange')
+  @Roles(Role.OWNER, Role.Employee)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'ربط عملية شراء كسر بفاتورة بيع باركود (استبدال) لاحتساب الزيادة فقط',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['barcodeInvoiceId', 'scrapPurchaseId'],
+      properties: {
+        barcodeInvoiceId: { type: 'string', example: '675a...' },
+        scrapPurchaseId: { type: 'string', example: '675b...' },
+      },
+    },
+  })
+  async linkExchange(
+    @Body() body: { barcodeInvoiceId: string; scrapPurchaseId: string },
+    @Request() req: any,
+  ) {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const result = await this.ledgerService.linkExchange(
+      body.barcodeInvoiceId,
+      body.scrapPurchaseId,
+      userId,
+    );
+    return {
+      success: true,
+      message: 'تم ربط الاستبدال وحساب صافي الزيادة بنجاح',
+      data: result,
     };
   }
 }

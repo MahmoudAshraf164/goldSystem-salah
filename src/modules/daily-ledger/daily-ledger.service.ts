@@ -1,14 +1,24 @@
-import { Injectable } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { Invoice } from '../sales/schemas/invoice.schema';
 import { ScrapInvoice } from '../scrap-invoices/schemas/scrap-invoice.schema';
 import { Income } from '../income/schemas/income.schema';
 import { Expense } from '../expenses/schemas/expense.schema';
-import { BullionSale } from '../bullion-sales/schemas/bullion-sale.schema';
 import { BarcodeInvoice } from '../barcode-sales/schemas/barcode-invoice.schema';
 import { ScrapPurchase } from '../scrap-purchases/schemas/scrap-purchases.schema';
 import { SupplierTransaction } from '../suppliers/schemas/supplier-transaction.schema';
+import { SafeService } from '../safe/safe.service';
+import {
+  BullionSale,
+  BullionSaleStatus,
+} from '../bullion-sales/schemas/bullion-sale.schema';
+
+const CAIRO_TIME_ZONE = 'Africa/Cairo';
 
 @Injectable()
 export class DailyLedgerService {
@@ -26,8 +36,12 @@ export class DailyLedgerService {
     private readonly scrapPurchaseModel: Model<ScrapPurchase>,
     @InjectModel(SupplierTransaction.name)
     private readonly supplierTransactionModel: Model<SupplierTransaction>,
+    private readonly safeService: SafeService,
   ) {}
 
+  // =========================================================================
+  // 1. التقرير الإجمالي القديم (كما هو بدون كسر أي شاشة تعتمد عليه)
+  // =========================================================================
   async getLedgerReport() {
     const ranges = this.getStrictDateRanges();
 
@@ -51,6 +65,430 @@ export class DailyLedgerService {
     };
   }
 
+  private computeBarcodeInvoiceBreakdown(inv: any) {
+    const totalAmount = Number(inv.finalPaidAmount ?? inv.totalAmount ?? 0);
+    const exchangeScrapAmount = Number(inv.exchangeScrapAmount ?? 0);
+    const remainingAmount = Number(inv.remainingAmount ?? 0);
+    const expectedPaidAmount = parseFloat(
+      Math.max(0, totalAmount - exchangeScrapAmount - remainingAmount).toFixed(
+        2,
+      ),
+    );
+    const storedPaidAmount =
+      typeof inv.paidAmount === 'number'
+        ? parseFloat(inv.paidAmount.toFixed(2))
+        : null;
+
+    const paidAmount =
+      storedPaidAmount !== null &&
+      (remainingAmount > 0 || exchangeScrapAmount > 0 || storedPaidAmount > 0)
+        ? storedPaidAmount
+        : expectedPaidAmount;
+
+    return {
+      totalAmount,
+      exchangeScrapAmount,
+      remainingAmount,
+      expectedPaidAmount,
+      paidAmount,
+      isPaidAmountSynced: paidAmount === expectedPaidAmount,
+    };
+  }
+
+  // =========================================================================
+  // 2. دفتر اليومية التفصيلي (الداخل يمين / الخارج شمال) لأي يوم تختاره
+  // =========================================================================
+  async getDailyBookByDate(dateStr?: string) {
+    const { start, end, normalizedDate } = this.getDayRangeFromString(dateStr);
+
+    const [
+      barcodeInvoices,
+      scrapInvoices,
+      bullionSales,
+      scrapPurchases,
+      expenses,
+    ] = await Promise.all([
+      this.barcodeInvoiceModel
+        .find({
+          createdAt: { $gte: start, $lte: end },
+          isCancelled: { $ne: true },
+        })
+        .populate('customer', 'fullName phoneNumber country')
+        .populate('createdBy', 'fullName name')
+        .sort({ createdAt: -1 })
+        .exec(),
+
+      this.scrapInvoiceModel
+        .find({
+          createdAt: { $gte: start, $lte: end },
+          status: 'COMPLETED',
+        })
+        .populate('customer', 'fullName phoneNumber')
+        .populate('actionBy', 'fullName name')
+        .sort({ createdAt: -1 })
+        .exec(),
+
+      this.bullionSaleModel
+        .find({
+          createdAt: { $gte: start, $lte: end },
+          status: BullionSaleStatus.COMPLETED,
+        })
+        .populate('customer', 'fullName phoneNumber')
+        .populate('seller', 'fullName name')
+        .sort({ createdAt: -1 })
+        .exec(),
+
+      this.scrapPurchaseModel
+        .find({ createdAt: { $gte: start, $lte: end } })
+        .populate('actionBy', 'fullName name')
+        .sort({ createdAt: -1 })
+        .exec(),
+
+      this.expenseModel
+        .find({ createdAt: { $gte: start, $lte: end } })
+        .populate('actionBy', 'fullName name')
+        .sort({ createdAt: -1 })
+        .exec(),
+    ]);
+
+    const inflowRows: any[] = [];
+
+    for (const inv of barcodeInvoices as any[]) {
+      const calc = this.computeBarcodeInvoiceBreakdown(inv);
+      inflowRows.push({
+        id: inv._id,
+        source: 'BARCODE_SALE',
+        sourceLabel: 'بيع ذهب جديد (باركود)',
+        invoiceNumber: inv.invoiceNumber,
+        createdAt: inv.createdAt,
+        customerName: inv.customer?.fullName || 'عميل نقدي',
+        customerPhone: inv.customer?.phoneNumber || '',
+        items: (inv.items || []).map((it: any) => ({
+          title: it.title,
+          karat: it.karat,
+          weight: it.netWeight,
+          price: it.finalPrice,
+        })),
+        totalAmount: calc.totalAmount,
+        paidAmount: calc.paidAmount,
+        expectedPaidAmount: calc.expectedPaidAmount,
+        isPaidAmountSynced: calc.isPaidAmountSynced,
+        remainingAmount: calc.remainingAmount,
+        remainingNote: inv.remainingNote || '',
+        exchangeGroupId: inv.exchangeGroupId || null,
+        exchangeScrapAmount: calc.exchangeScrapAmount,
+        isExchange: Boolean(inv.exchangeGroupId),
+        actionBy: inv.createdBy?.fullName || inv.createdBy?.name || '-',
+      });
+    }
+
+    for (const inv of scrapInvoices as any[]) {
+      inflowRows.push({
+        id: inv._id,
+        source: 'SCRAP_SALE',
+        sourceLabel: 'بيع ذهب كسر',
+        invoiceNumber: inv.invoiceNumber,
+        createdAt: inv.createdAt,
+        customerName: inv.customer?.fullName || 'عميل نقدي',
+        customerPhone: inv.customer?.phoneNumber || '',
+        items: [
+          {
+            title: `ذهب كسر عيار ${inv.karat}`,
+            karat: inv.karat,
+            weight: inv.weight,
+            price: inv.totalPrice,
+          },
+        ],
+        totalAmount: inv.totalPrice,
+        paidAmount: inv.totalPrice,
+        expectedPaidAmount: inv.totalPrice,
+        isPaidAmountSynced: true,
+        remainingAmount: 0,
+        remainingNote: '',
+        exchangeGroupId: null,
+        exchangeScrapAmount: 0,
+        isExchange: false,
+        actionBy: inv.actionBy?.fullName || inv.actionBy?.name || '-',
+      });
+    }
+
+    for (const inv of bullionSales as any[]) {
+      const paid = Number(inv.paidAmount ?? inv.grandTotal ?? 0);
+      inflowRows.push({
+        id: inv._id,
+        source: 'BULLION_SALE',
+        sourceLabel: 'بيع سبائك',
+        invoiceNumber: inv.invoiceNumber,
+        createdAt: inv.createdAt,
+        customerName: inv.customer?.fullName || 'عميل نقدي',
+        customerPhone: inv.customer?.phoneNumber || '',
+        items: (inv.items || []).map((it: any) => ({
+          title: `${it.title} (×${it.quantity})`,
+          karat: it.karat,
+          weight: Number((it.weightPerUnit * it.quantity).toFixed(3)),
+          price: it.itemTotalPrice,
+        })),
+        totalAmount: inv.grandTotal,
+        paidAmount: paid,
+        expectedPaidAmount: paid,
+        isPaidAmountSynced: true,
+        remainingAmount: Math.max(0, Number(inv.grandTotal || 0) - paid),
+        remainingNote: '',
+        exchangeGroupId: null,
+        exchangeScrapAmount: 0,
+        isExchange: false,
+        actionBy: inv.seller?.fullName || inv.seller?.name || '-',
+      });
+    }
+
+    inflowRows.sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+
+    const outflowRows: any[] = [];
+
+    for (const pur of scrapPurchases as any[]) {
+      const isExchange = Boolean(pur.exchangeGroupId);
+      outflowRows.push({
+        id: pur._id,
+        source: 'SCRAP_PURCHASE',
+        sourceLabel: isExchange ? 'شراء كسر (بدل)' : 'شراء ذهب كسر',
+        refNumber: pur.purchaseNumber,
+        createdAt: pur.createdAt,
+        customerName: pur.customerName || 'زبون',
+        title: `كسر عيار ${pur.karat} - ${pur.weight} جم`,
+        karat: pur.karat,
+        weight: pur.weight,
+        amount: pur.totalPrice,
+        cashOutAmount: isExchange ? 0 : pur.totalPrice,
+        exchangeGroupId: pur.exchangeGroupId || null,
+        isExchange,
+        notes: pur.notes || '',
+        actionBy: pur.actionBy?.fullName || pur.actionBy?.name || '-',
+      });
+    }
+
+    for (const exp of expenses as any[]) {
+      outflowRows.push({
+        id: exp._id,
+        source: 'EXPENSE',
+        sourceLabel: 'مصروف نثري',
+        refNumber: null,
+        createdAt: exp.createdAt,
+        customerName: '-',
+        title: exp.title,
+        karat: null,
+        weight: null,
+        amount: exp.amount,
+        cashOutAmount: exp.amount,
+        exchangeGroupId: null,
+        isExchange: false,
+        category: exp.category,
+        notes: '',
+        actionBy: exp.actionBy?.fullName || exp.actionBy?.name || '-',
+      });
+    }
+
+    outflowRows.sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+
+    const totalInflowCash = parseFloat(
+      inflowRows.reduce((s, r) => s + Number(r.paidAmount || 0), 0).toFixed(2),
+    );
+    const totalRemainingAmount = parseFloat(
+      inflowRows
+        .reduce((s, r) => s + Number(r.remainingAmount || 0), 0)
+        .toFixed(2),
+    );
+    const totalOutflowCash = parseFloat(
+      outflowRows
+        .reduce((s, r) => s + Number(r.cashOutAmount || 0), 0)
+        .toFixed(2),
+    );
+    const netDayCash = parseFloat(
+      (totalInflowCash - totalOutflowCash).toFixed(2),
+    );
+
+    return {
+      date: normalizedDate,
+      period: { start, end },
+      summary: {
+        totalInflowCash,
+        totalOutflowCash,
+        totalRemainingAmount,
+        netDayCash,
+      },
+      inflowRows,
+      outflowRows,
+    };
+  }
+
+  // =========================================================================
+  // 3. تسجيل/تعديل الباقي (الآجل) وملحوظة في صف فاتورة الباركود
+  // =========================================================================
+  async setBarcodeInvoiceRemaining(
+    invoiceId: string,
+    remainingAmount: number,
+    remainingNote: string,
+    userId: string,
+  ) {
+    if (!Types.ObjectId.isValid(invoiceId)) {
+      throw new BadRequestException('معرف الفاتورة غير صالح');
+    }
+
+    const invoice: any = await this.barcodeInvoiceModel.findById(invoiceId);
+    if (!invoice) {
+      throw new NotFoundException('الفاتورة غير موجودة');
+    }
+    if (invoice.isCancelled) {
+      throw new BadRequestException('لا يمكن تعديل فاتورة ملغاة');
+    }
+
+    const calc = this.computeBarcodeInvoiceBreakdown(invoice);
+    const maxRemaining = Math.max(
+      0,
+      calc.totalAmount - calc.exchangeScrapAmount,
+    );
+
+    if (remainingAmount < 0 || remainingAmount > maxRemaining) {
+      throw new BadRequestException(
+        `المبلغ المتبقي يجب أن يكون بين 0 و ${maxRemaining}`,
+      );
+    }
+
+    const oldPaid = calc.paidAmount;
+    const newPaid = parseFloat(
+      Math.max(
+        0,
+        calc.totalAmount - calc.exchangeScrapAmount - remainingAmount,
+      ).toFixed(2),
+    );
+    const cashDiff = parseFloat((newPaid - oldPaid).toFixed(2));
+
+    invoice.remainingAmount = parseFloat(remainingAmount.toFixed(2));
+    invoice.paidAmount = newPaid;
+    invoice.remainingNote = remainingNote?.trim() || '';
+    await invoice.save();
+
+    if (cashDiff < 0) {
+      await this.safeService.triggerTransaction(
+        Math.abs(cashDiff),
+        'OUTFLOW',
+        `تسجيل باقي/آجل على فاتورة (${invoice.invoiceNumber}): ${invoice.remainingNote}`,
+        userId,
+      );
+    } else if (cashDiff > 0) {
+      await this.safeService.triggerTransaction(
+        cashDiff,
+        'INFLOW',
+        `تحصيل دفعة من باقي فاتورة (${invoice.invoiceNumber})`,
+        userId,
+      );
+    }
+
+    return invoice;
+  }
+
+  // =========================================================================
+  // 4. إضافة مصروف نثري سريع من العمود الشمال في دفتر اليومية
+  // =========================================================================
+  async addQuickExpense(title: string, amount: number, userId: string) {
+    if (!userId || !Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('معرف المستخدم غير صالح');
+    }
+    if (!title || !title.trim()) {
+      throw new BadRequestException('بيان المصروف مطلوب');
+    }
+    if (!amount || amount <= 0) {
+      throw new BadRequestException('المبلغ يجب أن يكون أكبر من صفر');
+    }
+
+    const expense = await this.expenseModel.create({
+      title: title.trim(),
+      amount: parseFloat(amount.toFixed(2)),
+      category: 'SHOP_EXPENSES',
+      actionBy: new Types.ObjectId(userId),
+    });
+
+    await this.safeService.triggerTransaction(
+      expense.amount,
+      'OUTFLOW',
+      `مصروف يومي (دفتر اليومية): ${expense.title}`,
+      userId,
+    );
+
+    return expense;
+  }
+
+  // =========================================================================
+  // 5. ربط عملية شراء كسر بفاتورة بيع باركود (استبدال - زيادة فقط)
+  // =========================================================================
+  async linkExchange(
+    barcodeInvoiceId: string,
+    scrapPurchaseId: string,
+    userId: string,
+    reverseScrapSafeOutflow = true,
+  ) {
+    if (
+      !Types.ObjectId.isValid(barcodeInvoiceId) ||
+      !Types.ObjectId.isValid(scrapPurchaseId)
+    ) {
+      throw new BadRequestException('معرفات الفاتورة أو شراء الكسر غير صالحة');
+    }
+
+    const [invoice, purchase]: any[] = await Promise.all([
+      this.barcodeInvoiceModel.findById(barcodeInvoiceId),
+      this.scrapPurchaseModel.findById(scrapPurchaseId),
+    ]);
+
+    if (!invoice) throw new NotFoundException('فاتورة الباركود غير موجودة');
+    if (!purchase) throw new NotFoundException('عملية شراء الكسر غير موجودة');
+    if (invoice.isCancelled) {
+      throw new BadRequestException('لا يمكن ربط فاتورة ملغاة');
+    }
+    if (invoice.exchangeGroupId || purchase.exchangeGroupId) {
+      throw new BadRequestException('إحدى العمليتين مربوطة باستبدال بالفعل');
+    }
+
+    const groupId = `EXC-${Date.now()}`;
+    const scrapValue = parseFloat(Number(purchase.totalPrice || 0).toFixed(2));
+    const total = Number(invoice.finalPaidAmount ?? invoice.totalAmount ?? 0);
+    const remaining = Number(invoice.remainingAmount ?? 0);
+    const netIncreasePaid = parseFloat(
+      Math.max(0, total - scrapValue - remaining).toFixed(2),
+    );
+
+    invoice.exchangeGroupId = groupId;
+    invoice.exchangeScrapAmount = scrapValue;
+    invoice.paidAmount = netIncreasePaid;
+    purchase.exchangeGroupId = groupId;
+
+    await Promise.all([invoice.save(), purchase.save()]);
+
+    if (reverseScrapSafeOutflow && scrapValue > 0) {
+      await this.safeService.triggerTransaction(
+        scrapValue,
+        'INFLOW',
+        `تسوية استبدال (${groupId}): رد أثر خروج شراء الكسر ${purchase.purchaseNumber} للربط بفاتورة ${invoice.invoiceNumber}`,
+        userId,
+      );
+    }
+
+    return {
+      exchangeGroupId: groupId,
+      invoiceNumber: invoice.invoiceNumber,
+      purchaseNumber: purchase.purchaseNumber,
+      newGoldTotal: total,
+      scrapDiscount: scrapValue,
+      netIncreasePaid,
+      safeReconciled: Boolean(reverseScrapSafeOutflow && scrapValue > 0),
+    };
+  }
+
+  // --- دوال الحسابات المساعدة للتقرير الإجمالي ---
   private async getDataForRange(start: Date, end: Date) {
     const newGoldCash = await this.getCash(
       this.newInvoiceModel,
@@ -63,7 +501,7 @@ export class DailyLedgerService {
       this.bullionSaleModel,
       start,
       end,
-      'COMPLETED',
+      BullionSaleStatus.COMPLETED,
     );
     const scrapGoldCash = await this.getCash(
       this.scrapInvoiceModel,
@@ -229,7 +667,10 @@ export class DailyLedgerService {
 
     const bullionGoldReport = await this.bullionSaleModel.aggregate([
       {
-        $match: { createdAt: { $gte: start, $lte: end }, status: 'COMPLETED' },
+        $match: {
+          createdAt: { $gte: start, $lte: end },
+          status: BullionSaleStatus.COMPLETED,
+        },
       },
       { $unwind: '$items' },
       {
@@ -243,17 +684,8 @@ export class DailyLedgerService {
     ]);
 
     const scrapPurchaseReport = await this.scrapPurchaseModel.aggregate([
-      {
-        $match: {
-          createdAt: { $gte: start, $lte: end },
-        },
-      },
-      {
-        $group: {
-          _id: '$karat',
-          totalWeight: { $sum: '$weight' },
-        },
-      },
+      { $match: { createdAt: { $gte: start, $lte: end } } },
+      { $group: { _id: '$karat', totalWeight: { $sum: '$weight' } } },
     ]);
 
     const getWeightByKarat = (report: any[], karat: number) =>
@@ -296,54 +728,151 @@ export class DailyLedgerService {
     };
   }
 
-  private getStrictDateRanges() {
-    const EGYPT_OFFSET = 3 * 60 * 60 * 1000;
-    const cairoDateStr = new Date().toLocaleString('en-US', {
-      timeZone: 'Africa/Cairo',
+  private getTimeZoneOffsetMs(date: Date, timeZone: string): number {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
     });
-    const nowLocal = new Date(cairoDateStr);
-
-    const todayStart = new Date(
-      nowLocal.getFullYear(),
-      nowLocal.getMonth(),
-      nowLocal.getDate(),
-      0,
-      0,
-      0,
-      0,
+    const parts = formatter.formatToParts(date);
+    const map: Record<string, string> = {};
+    for (const part of parts) {
+      if (part.type !== 'literal') map[part.type] = part.value;
+    }
+    const asUtc = Date.UTC(
+      Number(map.year),
+      Number(map.month) - 1,
+      Number(map.day),
+      Number(map.hour === '24' ? '00' : map.hour),
+      Number(map.minute),
+      Number(map.second),
     );
-    const todayEnd = new Date(
-      nowLocal.getFullYear(),
-      nowLocal.getMonth(),
-      nowLocal.getDate(),
-      23,
-      59,
-      59,
-      999,
-    );
+    return asUtc - date.getTime();
+  }
 
-    const logicStartDate = (base: Date, days: number) => {
-      const d = new Date(base);
-      d.setDate(d.getDate() - days);
-      return d;
+  private zonedMidnightToUtc(
+    year: number,
+    month: number,
+    day: number,
+    hour: number,
+    minute: number,
+    second: number,
+    ms: number,
+  ): Date {
+    const utcGuess = new Date(
+      Date.UTC(year, month - 1, day, hour, minute, second, ms),
+    );
+    const offsetMs = this.getTimeZoneOffsetMs(utcGuess, CAIRO_TIME_ZONE);
+    return new Date(utcGuess.getTime() - offsetMs);
+  }
+
+  private getDayRangeFromString(dateStr?: string) {
+    let year: number;
+    let month: number;
+    let day: number;
+
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const [y, m, d] = dateStr.split('-').map(Number);
+      year = y;
+      month = m;
+      day = d;
+    } else {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: CAIRO_TIME_ZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date());
+      const map: Record<string, string> = {};
+      for (const p of parts) {
+        if (p.type !== 'literal') map[p.type] = p.value;
+      }
+      year = Number(map.year);
+      month = Number(map.month);
+      day = Number(map.day);
+    }
+
+    const normalizedDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const start = this.zonedMidnightToUtc(year, month, day, 0, 0, 0, 0);
+    const end = this.zonedMidnightToUtc(year, month, day, 23, 59, 59, 999);
+
+    return { normalizedDate, start, end };
+  }
+
+  private getStrictDateRanges() {
+    const { normalizedDate } = this.getDayRangeFromString();
+    const [year, month, day] = normalizedDate.split('-').map(Number);
+
+    const shiftDays = (offsetDays: number) => {
+      const refUtc = new Date(Date.UTC(year, month - 1, day + offsetDays));
+      return {
+        y: refUtc.getUTCFullYear(),
+        m: refUtc.getUTCMonth() + 1,
+        d: refUtc.getUTCDate(),
+      };
     };
 
-    const yesterdayStart = logicStartDate(todayStart, 1);
-    const yesterdayEnd = logicStartDate(todayEnd, 1);
-    const last7DaysStart = logicStartDate(todayStart, 7);
+    const today = { y: year, m: month, d: day };
+    const yesterday = shiftDays(-1);
+    const last7DaysStart = shiftDays(-7);
 
     return {
       today: {
-        start: new Date(todayStart.getTime() - EGYPT_OFFSET),
-        end: new Date(todayEnd.getTime() - EGYPT_OFFSET),
+        start: this.zonedMidnightToUtc(today.y, today.m, today.d, 0, 0, 0, 0),
+        end: this.zonedMidnightToUtc(
+          today.y,
+          today.m,
+          today.d,
+          23,
+          59,
+          59,
+          999,
+        ),
       },
       yesterday: {
-        start: new Date(yesterdayStart.getTime() - EGYPT_OFFSET),
-        end: new Date(yesterdayEnd.getTime() - EGYPT_OFFSET),
+        start: this.zonedMidnightToUtc(
+          yesterday.y,
+          yesterday.m,
+          yesterday.d,
+          0,
+          0,
+          0,
+          0,
+        ),
+        end: this.zonedMidnightToUtc(
+          yesterday.y,
+          yesterday.m,
+          yesterday.d,
+          23,
+          59,
+          59,
+          999,
+        ),
       },
       last7Days: {
-        start: new Date(last7DaysStart.getTime() - EGYPT_OFFSET),
-        end: new Date(yesterdayEnd.getTime() - EGYPT_OFFSET),
+        start: this.zonedMidnightToUtc(
+          last7DaysStart.y,
+          last7DaysStart.m,
+          last7DaysStart.d,
+          0,
+          0,
+          0,
+          0,
+        ),
+        end: this.zonedMidnightToUtc(
+          yesterday.y,
+          yesterday.m,
+          yesterday.d,
+          23,
+          59,
+          59,
+          999,
+        ),
       },
     };
   }
