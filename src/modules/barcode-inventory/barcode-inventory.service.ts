@@ -309,6 +309,13 @@ export class BarcodeInventoryService {
     const session = await this.connection.startSession();
     session.startTransaction();
 
+    console.log('UPDATE BARCODE DTO:', {
+      idOrBarcode,
+      tagWeight: updateDto.tagWeight,
+      grossWeight: updateDto.grossWeight,
+      typeOfTag: typeof updateDto.tagWeight,
+    });
+
     try {
       const isObjectId = Types.ObjectId.isValid(idOrBarcode);
       const query = isObjectId
