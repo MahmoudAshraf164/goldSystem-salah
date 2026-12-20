@@ -175,4 +175,37 @@ export class DailyLedgerController {
       data: result,
     };
   }
+  @Post('unlink-exchange')
+  @Roles(Role.OWNER, Role.Employee)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'فك ربط عملية استبدال وإعادة شراء الكسر كعملية شراء عادية',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['barcodeInvoiceId'],
+      properties: {
+        barcodeInvoiceId: { type: 'string', example: '675a...' },
+        reverseScrapSafeInflow: { type: 'boolean', example: true },
+      },
+    },
+  })
+  async unlinkExchange(
+    @Body()
+    body: { barcodeInvoiceId: string; reverseScrapSafeInflow?: boolean },
+    @Request() req: any,
+  ) {
+    const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const result = await this.ledgerService.unlinkExchange(
+      body.barcodeInvoiceId,
+      userId,
+      body.reverseScrapSafeInflow ?? true,
+    );
+    return {
+      success: true,
+      message: 'تم فك ربط الاستبدال وتحديث البيانات بنجاح',
+      data: result,
+    };
+  }
 }

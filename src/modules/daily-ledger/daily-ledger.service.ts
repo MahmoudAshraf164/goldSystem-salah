@@ -488,6 +488,82 @@ export class DailyLedgerService {
     };
   }
 
+  // =========================================================================
+  // 6. فك ربط الاستبدال (Unlink Exchange) وإعادة الكسر لشراء عادي
+  // =========================================================================
+  async unlinkExchange(
+    barcodeInvoiceId: string,
+    userId: string,
+    reverseScrapSafeInflow = true,
+  ) {
+    if (!Types.ObjectId.isValid(barcodeInvoiceId)) {
+      throw new BadRequestException('معرف الفاتورة غير صالح');
+    }
+
+    const invoice: any =
+      await this.barcodeInvoiceModel.findById(barcodeInvoiceId);
+    if (!invoice) {
+      throw new NotFoundException('فاتورة الباركود غير موجودة');
+    }
+
+    const exchangeGroupId = invoice.exchangeGroupId;
+    if (!exchangeGroupId) {
+      throw new BadRequestException('هذه الفاتورة غير مربوطة بعملية استبدال');
+    }
+
+    const linkedPurchases: any[] = await this.scrapPurchaseModel
+      .find({ exchangeGroupId })
+      .exec();
+
+    const scrapDiscount = parseFloat(
+      Number(invoice.exchangeScrapAmount || 0).toFixed(2),
+    );
+    const total = Number(invoice.finalPaidAmount ?? invoice.totalAmount ?? 0);
+    const remaining = Number(invoice.remainingAmount ?? 0);
+    const restoredPaidAmount = parseFloat(
+      Math.max(0, total - remaining).toFixed(2),
+    );
+
+    invoice.exchangeGroupId = null;
+    invoice.exchangeScrapAmount = 0;
+    invoice.paidAmount = restoredPaidAmount;
+
+    await Promise.all([
+      invoice.save(),
+      this.scrapPurchaseModel
+        .updateMany({ exchangeGroupId }, { $set: { exchangeGroupId: null } })
+        .exec(),
+    ]);
+
+    // تسوية حذرة للخزنة: فقط لو تم رد أثر خروج الكسر سابقاً عند الربط
+    const settlementAmount =
+      scrapDiscount > 0
+        ? scrapDiscount
+        : parseFloat(
+            linkedPurchases
+              .reduce((sum, p) => sum + Number(p.totalPrice || 0), 0)
+              .toFixed(2),
+          );
+
+    if (reverseScrapSafeInflow && settlementAmount > 0) {
+      await this.safeService.triggerTransaction(
+        settlementAmount,
+        'OUTFLOW',
+        `فك ربط استبدال (${exchangeGroupId}): إعادة تسجيل خروج شراء الكسر للفاتورة ${invoice.invoiceNumber}`,
+        userId,
+      );
+    }
+
+    return {
+      exchangeGroupId,
+      invoiceId: invoice._id.toString(),
+      invoiceNumber: invoice.invoiceNumber,
+      unlinkedPurchasesCount: linkedPurchases.length,
+      restoredPaidAmount,
+      safeReconciled: Boolean(reverseScrapSafeInflow && settlementAmount > 0),
+    };
+  }
+
   // --- دوال الحسابات المساعدة للتقرير الإجمالي ---
   private async getDataForRange(start: Date, end: Date) {
     const newGoldCash = await this.getCash(
