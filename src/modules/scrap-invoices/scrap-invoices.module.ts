@@ -12,7 +12,8 @@ import {
   ScrapGoldSchema,
 } from '../scrap-gold/schemas/scrap-gold.schema';
 import { StockMovementsModule } from '../stock-movements/stock-movements.module';
-import { SafeModule } from '../safe/safe.module'; // 👈 استيراد موديول الخزنة
+import { SafeModule } from '../safe/safe.module';
+import { CustomersModule } from '../customers/customers.module';
 
 @Module({
   imports: [
@@ -22,7 +23,8 @@ import { SafeModule } from '../safe/safe.module'; // 👈 استيراد مود�
       { name: ScrapGold.name, schema: ScrapGoldSchema },
     ]),
     StockMovementsModule,
-    SafeModule, // 👈 حقن الخزنة هنا لربطها مالياً
+    SafeModule,
+    CustomersModule,
   ],
   controllers: [ScrapInvoicesController],
   providers: [ScrapInvoicesService],

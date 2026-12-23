@@ -11,6 +11,7 @@ import { CreateScrapInvoiceDto } from './dto/create-scrap-invoice.dto';
 import { UpdateScrapInvoiceDto } from './dto/update-scrap-invoice.dto';
 import { ScrapGold } from '../scrap-gold/schemas/scrap-gold.schema';
 import { Customer } from '../customers/schemas/customer.schema';
+import { CustomersService } from '../customers/customers.service';
 import { StockMovementsService } from '../stock-movements/stock-movements.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { SafeService } from '../safe/safe.service';
@@ -22,6 +23,7 @@ export class ScrapInvoicesService {
     private readonly scrapInvoiceModel: Model<ScrapInvoice>,
     @InjectModel(Customer.name) private readonly customerModel: Model<Customer>,
     @InjectModel(ScrapGold.name) private readonly scrapModel: Model<ScrapGold>,
+    private readonly customersService: CustomersService,
     private readonly movementsService: StockMovementsService,
     private readonly eventEmitter: EventEmitter2,
     private readonly safeService: SafeService,
@@ -31,16 +33,60 @@ export class ScrapInvoicesService {
   async createInvoice(
     dto: CreateScrapInvoiceDto,
     userId: string,
-  ): Promise<ScrapInvoice> {
-    const { customer, karat, weight, goldPriceToday } = dto;
+  ): Promise<any> {
+    const {
+      customer,
+      customerName,
+      customerPhone,
+      itemDescription,
+      karat,
+      weight,
+      goldPriceToday,
+    } = dto;
 
-    const existingCustomer = await this.customerModel
-      .findOne({ _id: customer, status: 'ACTIVE' })
-      .exec();
-    if (!existingCustomer)
-      throw new NotFoundException(
-        'عذراً، العميل المحدد غير موجود في النظام أو مؤرشف',
-      );
+    let existingCustomer: any = null;
+
+    if (customer) {
+      if (!Types.ObjectId.isValid(customer)) {
+        throw new BadRequestException('معرف العميل غير صالح');
+      }
+      existingCustomer = await this.customerModel
+        .findOne({ _id: customer, status: 'ACTIVE' })
+        .exec();
+      if (!existingCustomer) {
+        throw new NotFoundException(
+          'عذراً، العميل المحدد غير موجود في النظام أو مؤرشف',
+        );
+      }
+    } else if (customerName && customerName.trim()) {
+      const cleanName = customerName.trim();
+      const cleanPhone = customerPhone?.trim();
+
+      if (cleanPhone) {
+        existingCustomer = await this.customersService.findByPhone(cleanPhone);
+      }
+
+      if (!existingCustomer) {
+        existingCustomer = await this.customerModel
+          .findOne({
+            status: 'ACTIVE',
+            fullName: {
+              $regex: `^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+              $options: 'i',
+            },
+          })
+          .exec();
+      }
+
+      if (!existingCustomer) {
+        existingCustomer = await this.customersService.create({
+          fullName: cleanName,
+          ...(cleanPhone ? { phoneNumber: cleanPhone } : {}),
+        } as any);
+      }
+    } else {
+      throw new BadRequestException('يجب تحديد العميل أو إدخال اسم العميل');
+    }
 
     const scrapRecord = await this.scrapModel.findOne({ karat }).exec();
     if (!scrapRecord || scrapRecord.totalWeight < weight) {
@@ -77,9 +123,14 @@ export class ScrapInvoicesService {
 
     const timestamp = Date.now().toString().slice(-6);
     const invoiceNumber = `SCRAP-SALE-${new Date().getFullYear()}-${timestamp}`;
+    const cleanDescription = itemDescription?.trim() || '';
 
     const newInvoice = new this.scrapInvoiceModel({
-      ...dto,
+      customer: existingCustomer._id,
+      karat,
+      weight,
+      goldPriceToday,
+      itemDescription: cleanDescription,
       invoiceNumber,
       makingChargesPerGram: finalMakingChargesPerGram,
       totalPrice: finalTotalPrice,
@@ -112,8 +163,15 @@ export class ScrapInvoicesService {
       { path: 'actionBy', select: 'fullName role' },
     ]);
 
-    this.eventEmitter.emit('scrap-invoice.created', populatedInvoice);
-    return populatedInvoice;
+    const invoiceObj: any = populatedInvoice.toObject
+      ? populatedInvoice.toObject()
+      : populatedInvoice;
+    invoiceObj.displayItemLabel = cleanDescription
+      ? `${cleanDescription} تصفيات عيار ${karat}`
+      : `تصفيات عيار ${karat}`;
+
+    this.eventEmitter.emit('scrap-invoice.created', invoiceObj);
+    return invoiceObj;
   }
 
   // ─── 2. تحديث وتعديل الفاتورة وموازنة فروق الخزنة ───
@@ -215,6 +273,10 @@ export class ScrapInvoicesService {
       if (!cust)
         throw new NotFoundException('العميل الجديد غير موجود أو غير نشط');
       oldInvoice.customer = new Types.ObjectId(dto.customer);
+    }
+
+    if (dto.itemDescription !== undefined) {
+      (oldInvoice as any).itemDescription = dto.itemDescription.trim();
     }
 
     oldInvoice.goldPriceToday = targetPriceToday;

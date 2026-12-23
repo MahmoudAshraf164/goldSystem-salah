@@ -32,6 +32,9 @@ export class ScrapInvoice extends Document {
   })
   status: string;
 
+  @Prop({ type: String, default: '' })
+  itemDescription: string; // مثال: "خاتم" -> يظهر في الفاتورة "خاتم تصفيات عيار 21"
+
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   actionBy: Types.ObjectId;
 }

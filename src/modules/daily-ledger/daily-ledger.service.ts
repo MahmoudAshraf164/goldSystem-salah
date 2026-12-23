@@ -426,53 +426,106 @@ export class DailyLedgerService {
   // =========================================================================
   // 5. ربط عملية شراء كسر بفاتورة بيع باركود (استبدال - زيادة فقط)
   // =========================================================================
+// =========================================================================
+  // 5. ربط عملية أو أكثر من شراء الكسر بفاتورة بيع باركود (استبدال متعدد العيارات)
+  // =========================================================================
   async linkExchange(
     barcodeInvoiceId: string,
-    scrapPurchaseId: string,
+    scrapPurchaseIdsInput: string | string[],
     userId: string,
     reverseScrapSafeOutflow = true,
   ) {
-    if (
-      !Types.ObjectId.isValid(barcodeInvoiceId) ||
-      !Types.ObjectId.isValid(scrapPurchaseId)
-    ) {
-      throw new BadRequestException('معرفات الفاتورة أو شراء الكسر غير صالحة');
+    if (!Types.ObjectId.isValid(barcodeInvoiceId)) {
+      throw new BadRequestException('معرف فاتورة الباركود غير صالح');
     }
 
-    const [invoice, purchase]: any[] = await Promise.all([
+    const rawIds = Array.isArray(scrapPurchaseIdsInput)
+      ? scrapPurchaseIdsInput
+      : scrapPurchaseIdsInput
+        ? [scrapPurchaseIdsInput]
+        : [];
+
+    const uniqueIds = [...new Set(rawIds.filter(Boolean))];
+
+    if (uniqueIds.length === 0) {
+      throw new BadRequestException(
+        'يجب اختيار عملية شراء كسر واحدة على الأقل للربط',
+      );
+    }
+
+    const invalidId = uniqueIds.find((id) => !Types.ObjectId.isValid(id));
+    if (invalidId) {
+      throw new BadRequestException(`معرف شراء الكسر غير صالح: ${invalidId}`);
+    }
+
+    const [invoice, purchases]: any[] = await Promise.all([
       this.barcodeInvoiceModel.findById(barcodeInvoiceId),
-      this.scrapPurchaseModel.findById(scrapPurchaseId),
+      this.scrapPurchaseModel.find({
+        _id: { $in: uniqueIds.map((id) => new Types.ObjectId(id)) },
+      }),
     ]);
 
-    if (!invoice) throw new NotFoundException('فاتورة الباركود غير موجودة');
-    if (!purchase) throw new NotFoundException('عملية شراء الكسر غير موجودة');
+    if (!invoice) {
+      throw new NotFoundException('فاتورة الباركود غير موجودة');
+    }
     if (invoice.isCancelled) {
       throw new BadRequestException('لا يمكن ربط فاتورة ملغاة');
     }
-    if (invoice.exchangeGroupId || purchase.exchangeGroupId) {
-      throw new BadRequestException('إحدى العمليتين مربوطة باستبدال بالفعل');
+    if (purchases.length !== uniqueIds.length) {
+      throw new NotFoundException(
+        'بعض عمليات شراء الكسر المحددة غير موجودة في النظام',
+      );
     }
 
-    const groupId = `EXC-${Date.now()}`;
-    const scrapValue = parseFloat(Number(purchase.totalPrice || 0).toFixed(2));
+    const alreadyLinked = purchases.find((p: any) => Boolean(p.exchangeGroupId));
+    if (alreadyLinked) {
+      throw new BadRequestException(
+        `عملية شراء الكسر (${alreadyLinked.purchaseNumber}) مربوطة باستبدال بالفعل`,
+      );
+    }
+
+    // لو الفاتورة مربوطة بالفعل باستبدال سابق، نضيف عليها بنفس الـ groupId
+    const groupId = invoice.exchangeGroupId || `EXC-${Date.now()}`;
+
+    const addedScrapValue = parseFloat(
+      purchases
+        .reduce((sum: number, p: any) => sum + Number(p.totalPrice || 0), 0)
+        .toFixed(2),
+    );
+    const previousScrapDiscount = parseFloat(
+      Number(invoice.exchangeScrapAmount || 0).toFixed(2),
+    );
+    const totalScrapDiscount = parseFloat(
+      (previousScrapDiscount + addedScrapValue).toFixed(2),
+    );
+
     const total = Number(invoice.finalPaidAmount ?? invoice.totalAmount ?? 0);
     const remaining = Number(invoice.remainingAmount ?? 0);
     const netIncreasePaid = parseFloat(
-      Math.max(0, total - scrapValue - remaining).toFixed(2),
+      Math.max(0, total - totalScrapDiscount - remaining).toFixed(2),
     );
 
     invoice.exchangeGroupId = groupId;
-    invoice.exchangeScrapAmount = scrapValue;
+    invoice.exchangeScrapAmount = totalScrapDiscount;
     invoice.paidAmount = netIncreasePaid;
-    purchase.exchangeGroupId = groupId;
 
-    await Promise.all([invoice.save(), purchase.save()]);
+    await Promise.all([
+      invoice.save(),
+      this.scrapPurchaseModel.updateMany(
+        { _id: { $in: purchases.map((p: any) => p._id) } },
+        { $set: { exchangeGroupId: groupId } },
+      ),
+    ]);
 
-    if (reverseScrapSafeOutflow && scrapValue > 0) {
+    const purchaseNumbers = purchases
+      .map((p: any) => p.purchaseNumber)
+      .join('، ');
+
+    if (reverseScrapSafeOutflow && addedScrapValue > 0) {
       await this.safeService.triggerTransaction(
-        scrapValue,
+        addedScrapValue,
         'INFLOW',
-        `تسوية استبدال (${groupId}): رد أثر خروج شراء الكسر ${purchase.purchaseNumber} للربط بفاتورة ${invoice.invoiceNumber}`,
+        `تسوية استبدال (${groupId}): رد أثر خروج شراء الكسر [${purchaseNumbers}] للربط بفاتورة ${invoice.invoiceNumber}`,
         userId,
       );
     }
@@ -480,14 +533,15 @@ export class DailyLedgerService {
     return {
       exchangeGroupId: groupId,
       invoiceNumber: invoice.invoiceNumber,
-      purchaseNumber: purchase.purchaseNumber,
+      purchaseNumbers,
+      linkedCount: purchases.length,
       newGoldTotal: total,
-      scrapDiscount: scrapValue,
+      scrapDiscount: totalScrapDiscount,
+      addedScrapValue,
       netIncreasePaid,
-      safeReconciled: Boolean(reverseScrapSafeOutflow && scrapValue > 0),
+      safeReconciled: Boolean(reverseScrapSafeOutflow && addedScrapValue > 0),
     };
   }
-
   // =========================================================================
   // 6. فك ربط الاستبدال (Unlink Exchange) وإعادة الكسر لشراء عادي
   // =========================================================================

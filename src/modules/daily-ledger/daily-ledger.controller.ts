@@ -141,37 +141,61 @@ export class DailyLedgerController {
       data: expense,
     };
   }
-
-  @Post('link-exchange')
+@Post('link-exchange')
   @Roles(Role.OWNER, Role.Employee)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      'ربط عملية شراء كسر بفاتورة بيع باركود (استبدال) لاحتساب الزيادة فقط',
+      'ربط عملية أو أكثر من شراء الكسر بفاتورة بيع باركود (استبدال متعدد العيارات)',
   })
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['barcodeInvoiceId', 'scrapPurchaseId'],
+      required: ['barcodeInvoiceId'],
       properties: {
         barcodeInvoiceId: { type: 'string', example: '675a...' },
-        scrapPurchaseId: { type: 'string', example: '675b...' },
+        scrapPurchaseIds: {
+          type: 'array',
+          items: { type: 'string' },
+          example: ['675b...', '675c...'],
+        },
+        scrapPurchaseId: {
+          type: 'string',
+          example: '675b...',
+          description: 'اختياري للتوافق مع الطلب القديم',
+        },
+        reverseScrapSafeOutflow: { type: 'boolean', example: true },
       },
     },
   })
   async linkExchange(
-    @Body() body: { barcodeInvoiceId: string; scrapPurchaseId: string },
+    @Body()
+    body: {
+      barcodeInvoiceId: string;
+      scrapPurchaseIds?: string[];
+      scrapPurchaseId?: string;
+      reverseScrapSafeOutflow?: boolean;
+    },
     @Request() req: any,
   ) {
     const userId = req.user?.userId || req.user?.sub || req.user?.id;
+    const ids =
+      body.scrapPurchaseIds && body.scrapPurchaseIds.length > 0
+        ? body.scrapPurchaseIds
+        : body.scrapPurchaseId
+          ? [body.scrapPurchaseId]
+          : [];
+
     const result = await this.ledgerService.linkExchange(
       body.barcodeInvoiceId,
-      body.scrapPurchaseId,
+      ids,
       userId,
+      body.reverseScrapSafeOutflow ?? true,
     );
+
     return {
       success: true,
-      message: 'تم ربط الاستبدال وحساب صافي الزيادة بنجاح',
+      message: 'تم ربط الاستبدال وتحديث البيانات والخزنة بنجاح',
       data: result,
     };
   }
